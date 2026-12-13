@@ -20,8 +20,10 @@ case "${MDCI_MODEL_RUNTIME}" in
 			--max-model-len "${MDCI_MODEL_MAX_LEN}" \
 			--gpu-memory-utilization "${MDCI_VLLM_GPU_UTIL}" \
 			--kv-cache-dtype "${MDCI_VLLM_KV_CACHE_DTYPE}" \
+			--trust-remote-code \
+			--tokenizer-mode qwen4 \
 			--enable-auto-tool-choice \
-			--tool-call-parser qwen3_coder
+			--tool-call-parser qwen4
 		;;
 	*)
 		echo "ERROR: MDCI_MODEL_RUNTIME must be ollama or vllm, not '${MDCI_MODEL_RUNTIME}'" >&2

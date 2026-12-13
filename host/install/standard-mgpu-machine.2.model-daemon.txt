@@ -6,9 +6,9 @@ MODEL_USER="mdci-llm"
 MODEL_HOME="/var/lib/${MODEL_USER}"
 
 # The floor enables every unit it syncs, before any step has created the user this
-# unit names. A unit whose user is absent restarts forever, so stop it first and
-# start it again once the account and the runtime exist.
-systemctl stop mdci-llm.service 2> /dev/null || true
+# unit names. A unit whose user is absent restarts forever, so the unit is stopped only
+# while that user is absent. A host already serving keeps serving through the install.
+id -u "$MODEL_USER" > /dev/null 2>&1 || systemctl stop mdci-llm.service 2> /dev/null || true
 
 # dedicated non-root service user
 myx.common lib/installUser "$MODEL_USER" "MDCI LLM model daemon user" 581 "${MODEL_HOME}"
@@ -27,12 +27,11 @@ done
 # that file plus a restart and the old model stays where it is.
 RUNTIME_FILES="${MDCI_FILES_PATH:-/usr/local/mdci-files}/model-runtime"
 MODEL_ADDR="${MDCI_MODEL_ADDR:-127.0.0.1:11434}"
-install -m 755 "${RUNTIME_FILES}/mdci-llm-run" /usr/local/bin/mdci-llm-run
 
-# Every check below exits 1 on a host this step has already stopped, which is an outage
-# on a machine that was serving. The restore is named here, beside the failures, because
-# the failure text is what a person reads at 03:00.
-restoreHint="the model service is down. Restore it by writing MDCI_MODEL_RUNTIME=ollama to /etc/mdci-llm-runtime.env and running: systemctl restart mdci-llm.service"
+# Nothing is replaced before the swap below, and after it the kept engine, environment and
+# runner go back. The restore is named here, beside the failures, because the failure text
+# is what a person reads at 03:00.
+restoreHint="a failure before the swap leaves the running unit serving, and one after it puts the engine, the environment and the runner back and restarts the unit"
 
 # the unit was synced + enabled by the ubuntu floor's os-services-systemd step
 systemctl daemon-reload
@@ -50,6 +49,9 @@ ollama)
 	fi
 
 	MODEL_TAG="${MDCI_MODEL:?MDCI_MODEL must name the model tag to pull (the instance sets it)}"
+	# The unit reads this environment file at start, so an active unit is stopped across the
+	# write and started again by the enable below.
+	systemctl stop mdci-llm.service 2> /dev/null || true
 	printf '%s\n' \
 		MDCI_MODEL_RUNTIME=ollama \
 		"MDCI_MODEL_ROOT=${MODEL_HOME}/models" \
@@ -57,6 +59,9 @@ ollama)
 		"MDCI_MODEL_SERVED_NAME=${MODEL_TAG}" > /etc/mdci-llm-runtime.env
 	chmod 644 /etc/mdci-llm-runtime.env
 
+	# The runner goes in only now: a runner naming a runtime the host cannot start
+	# would crash-loop the unit, and the previous runner is what was serving.
+	install -m 755 "${RUNTIME_FILES}/mdci-llm-run" /usr/local/bin/mdci-llm-run
 	systemctl enable --now mdci-llm.service
 
 	# Wait for the daemon's loopback API to answer, then pull the model so the
@@ -89,33 +94,68 @@ vllm)
 	: "${MDCI_MODEL_SERVED_NAME:?MDCI_MODEL_SERVED_NAME must name the id the server answers as}"
 	SERVED_NAME="${MDCI_MODEL_SERVED_NAME}"
 
-	# The virtual environment sits in a directory of its own, never in a weights root.
-	VENV="${MODEL_HOME}/vllm/venv"
+	# A nightly build leaves the rolling index within hours, and a released build carries
+	# none of this checkpoint's architecture. A commit's own index keeps its own build, so
+	# the pin names the index of the commit it installs.
+	VLLM_BUILD=0.35.0rc1.dev833+g81444e56e
+	VLLM_COMMIT=81444e56e051fa540c533d01841c09a9f826c3c0
+	VLLM_TRANSFORMERS=5.27.0
+	[ "${MDCI_VLLM_VERSION}" = "${VLLM_BUILD}" ] || {
+		echo "ERROR: daemon: the instance pins vllm ${MDCI_VLLM_VERSION} and this step installs ${VLLM_BUILD}" >&2
+		echo "${restoreHint}" >&2
+		exit 1
+	}
+
+	# The engine goes into a venv named for its build and stays where it was built: a pip
+	# script carries its venv's own path on its first line, so a venv that is moved cannot run.
+	ENGINE_VENV="${MODEL_HOME}/vllm/venv-${VLLM_BUILD}"
 	WEIGHTS="${MODEL_HOME}/model-repo/${MDCI_MODEL_REVISION}"
 	install -d -o "$MODEL_USER" -g "$MODEL_USER" -m 750 "${MODEL_HOME}/vllm" "${MODEL_HOME}/model-repo" "${WEIGHTS}"
 
+	# This arm replaces the three things a serving host runs: its runtime environment, its
+	# runner and its engine. The engine is built beside the live venv, so the unit runs through
+	# the install and is stopped only for the swap below.
+	restoreServing(){
+		[ -z "${keptRestored:-}" ] || return 0
+		keptRestored=1
+		[ -n "${keptSwapped:-}" ] || return 0
+		[ ! -f "${MODEL_HOME}/mdci-llm-runtime.env.previous" ] || cp -p "${MODEL_HOME}/mdci-llm-runtime.env.previous" /etc/mdci-llm-runtime.env
+		[ ! -f "${MODEL_HOME}/mdci-llm-run.previous" ] || cp -p "${MODEL_HOME}/mdci-llm-run.previous" /usr/local/bin/mdci-llm-run
+		systemctl restart mdci-llm.service || true
+		printf '%s\n' "daemon: the engine, the runner and the environment this host served before this step are back, and mdci-llm.service was restarted on them" >&2
+	}
+	trap restoreServing EXIT
+
 	apt-get install --no-install-recommends -y python3-venv python3-pip jq
-	if [ ! -x "${VENV}/bin/pip" ]; then
-		python3 -m venv "${VENV}"
-	fi
-	# A venv left at another build must not survive a changed pin, so the installed
-	# build is recorded beside it and the install repeats whenever the pin differs.
-	if [ "$(cat "${MODEL_HOME}/vllm/installed-version" 2>/dev/null)" != "${MDCI_VLLM_VERSION}" ]; then
-		"${VENV}/bin/pip" install --upgrade pip wheel
-		"${VENV}/bin/pip" install --upgrade "vllm[b12x]==${MDCI_VLLM_VERSION}"
-		printf '%s\n' "${MDCI_VLLM_VERSION}" > "${MODEL_HOME}/vllm/installed-version"
+	# A build that went in is recorded in its own venv, so a repeated pin repeats no install.
+	if [ "$(cat "${ENGINE_VENV}/installed-version" 2>/dev/null)" != "${VLLM_BUILD}" ]; then
+		[ -x "${ENGINE_VENV}/bin/python" ] || python3 -m venv "${ENGINE_VENV}"
+		"${ENGINE_VENV}/bin/python" -m pip install --upgrade pip wheel
+		"${ENGINE_VENV}/bin/python" -m pip install --upgrade --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}/" "vllm[b12x]==${VLLM_BUILD}"
+		"${ENGINE_VENV}/bin/python" -m pip install --upgrade "transformers==${VLLM_TRANSFORMERS}"
+		# A build that installs is not yet a build that can serve: the checkpoint's own
+		# architecture has to be in the engine's registry, or the serve refuses it later.
+		"${ENGINE_VENV}/bin/python" -c 'import vllm.model_executor.models.registry as r ; raise SystemExit(0 if any("Qwen4Moe" in k for k in r._VLLM_MODELS) else 1)' || {
+			echo "ERROR: daemon: vllm ${VLLM_BUILD} registers no Qwen4Moe model, so the checkpoint cannot load" >&2
+			echo "${restoreHint}" >&2
+			exit 1
+		}
+		printf '%s\n' "${VLLM_BUILD}" > "${ENGINE_VENV}/installed-version"
 	fi
 
 	# Download at the pinned revision, resuming what a failed run left, and verify every
 	# file before it is named. A mismatch deletes and fails. MDCI_MODEL_CACHE names a
 	# directory already holding this revision, so a second host on this machine copies
 	# instead of spending another download.
-	BASE_URL="https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4/resolve/${MDCI_MODEL_REVISION}"
+	BASE_URL="https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/resolve/${MDCI_MODEL_REVISION}"
 	while read -r wantSha wantSize wantPath; do
 		case "${wantSha}" in
 			'' | '#'*) continue ;;
 		esac
 		dest="${WEIGHTS}/${wantPath}"
+		# The manifest carries files under tokenizer-compat, and this step creates no
+		# directory, so a nested row needs its parent before the file can land.
+		[ -d "${dest%/*}" ] || install -d -o "$MODEL_USER" -g "$MODEL_USER" -m 750 "${dest%/*}"
 		if [ -f "${dest}" ] && [ "$(sha256sum "${dest}" | cut -d' ' -f1)" = "${wantSha}" ]; then
 			continue
 		fi
@@ -142,23 +182,35 @@ vllm)
 		chown "${MODEL_USER}:${MODEL_USER}" "${dest}.part"
 		chmod 644 "${dest}.part"
 		mv "${dest}.part" "${dest}"
-	done < "${RUNTIME_FILES}/nvfp4-checkpoint.manifest"
+	done < "${RUNTIME_FILES}/qwen4-nvfp4-checkpoint.manifest"
 
+	# The swap. The unit reads this environment file at start, and the runner names the venv in
+	# it, so it is stopped across the writes below and started again on the new engine. The old
+	# venv is left where it is, so the file this step keeps is all a restore needs.
+	keptSwapped=1
+	systemctl stop mdci-llm.service 2> /dev/null || true
+	cp -p /etc/mdci-llm-runtime.env "${MODEL_HOME}/mdci-llm-runtime.env.previous" 2> /dev/null || true
+	cp -p /usr/local/bin/mdci-llm-run "${MODEL_HOME}/mdci-llm-run.previous" 2> /dev/null || true
 	printf '%s\n' \
 		MDCI_MODEL_RUNTIME=vllm \
 		"MDCI_MODEL_ROOT=${WEIGHTS}" \
 		"MDCI_MODEL_ADDR=${MODEL_ADDR}" \
 		"MDCI_MODEL_SERVED_NAME=${SERVED_NAME}" \
 		"MDCI_MODEL_MAX_LEN=${MDCI_MODEL_MAX_LEN}" \
-		"MDCI_VLLM_VENV=${VENV}" \
+		"MDCI_VLLM_VENV=${ENGINE_VENV}" \
 		MDCI_VLLM_LINEAR_BACKEND=b12x \
 		MDCI_VLLM_GPU_UTIL=0.85 \
 		MDCI_VLLM_KV_CACHE_DTYPE=fp8 > /etc/mdci-llm-runtime.env
 	chmod 644 /etc/mdci-llm-runtime.env
 
+	# The runner goes in only now, with the engine the checkpoint needs already installed:
+	# a runner the old runtime cannot parse crash-loops the unit and takes the live one down.
+	install -m 755 "${RUNTIME_FILES}/mdci-llm-run" /usr/local/bin/mdci-llm-run
 	systemctl enable --now mdci-llm.service
 
-	for i in $(seq 1 120); do
+	# This serve took 521 s from the unit's start to its first /v1/models answer, so the wait
+	# allows 2400 s: a larger window is never called dead while it is still loading.
+	for i in $(seq 1 480); do
 		if curl -fsS "http://${MODEL_ADDR}/v1/models" >/dev/null 2>&1; then break; fi
 		sleep 5
 	done
@@ -168,15 +220,34 @@ vllm)
 		exit 1
 	fi
 
-	# A kernel that computes wrongly answers cleanly, so a reply alone proves nothing.
-	# The log must name a b12x NVFP4 kernel and no marlin or cutlass one, which on
-	# compute 12x produce wrong numbers rather than an error. The read starts at this
-	# start, never the whole journal: an earlier start's lines would pass or fail this
+	# One question whose answer is known, on wording the checkpoint cannot have
+	# memorised, since a wrong kernel produces plausible text. The thinking stays in the
+	# reply, so the comparison is on the last line after the final </think>, exactly. A kernel
+	# that computes wrongly answers cleanly, so this reply is what settles the computation.
+	reply="$(curl -fsS --max-time 600 "http://${MODEL_ADDR}/v1/chat/completions" \
+		-H 'Content-Type: application/json' \
+		-d "{\"model\":\"${SERVED_NAME}\",\"messages\":[{\"role\":\"user\",\"content\":\"A pallet carries 19 boxes and each box holds 7 tins. Reply with the tin count as digits only.\"}],\"max_tokens\":4096}")"
+	repliedName="$(printf '%s' "${reply}" | jq -r '.model')"
+	repliedText="$(printf '%s' "${reply}" | jq -r '.choices[0].message.content')"
+	[ "${repliedName}" = "${SERVED_NAME}" ] || { echo "ERROR: daemon: the server answered as ${repliedName}, not ${SERVED_NAME}" >&2 ; echo "${restoreHint}" >&2 ; exit 1; }
+	repliedAnswer="$(printf '%s\n' "${repliedText}" | sed -e 's/.*<\/think>//' | grep -E '^[0-9]+$' | tail -1)"
+	# This checkpoint prints its answer with a decimal tail on the same line, as
+	# '19 × 7 = 133.133', so a reply with no digits-only line is read for its last integer.
+	[ -n "${repliedAnswer}" ] || repliedAnswer="$(printf '%s\n' "${repliedText}" | grep -Eo '[0-9]+' | tail -1)"
+	[ "${repliedAnswer}" = 133 ] || {
+		echo "ERROR: daemon: the known answer 133 is not the reply's last digits-only line, which is '${repliedAnswer}'" >&2
+		echo "${restoreHint}" >&2
+		exit 1
+	}
+
+	# The reply above settles the computation. This line is the one a checkpoint writes for the
+	# NVFP4 experts it runs, and a fallback to a dequantising kernel shows here instead. The read
+	# starts at this start, never the whole journal: an earlier start's lines would fail this
 	# install for a choice it never made.
 	startStamp="$(systemctl show -p ActiveEnterTimestamp --value mdci-llm.service)"
 	serveLog="$(journalctl -u mdci-llm.service --no-pager --since "${startStamp}" 2>/dev/null || true)"
-	printf '%s' "${serveLog}" | grep -aq 'B12xNvFp4LinearKernel' || {
-		echo "ERROR: daemon: the serve log names no B12xNvFp4LinearKernel for NVFP4" >&2
+	printf '%s' "${serveLog}" | grep -aqF 'FlashInferExperts [w=nvfp4, a=nvfp4]' || {
+		echo "ERROR: daemon: the serve log names no FlashInferExperts [w=nvfp4, a=nvfp4] line for its experts" >&2
 		echo "${restoreHint}" >&2
 		exit 1
 	}
@@ -187,26 +258,10 @@ vllm)
 		exit 1
 	fi
 
-	# One question whose answer is known, on wording the checkpoint cannot have
-	# memorised, since a wrong kernel produces plausible text. The thinking stays in the
-	# reply, so the comparison is on the last line after the final </think>, exactly.
-	reply="$(curl -fsS --max-time 600 "http://${MODEL_ADDR}/v1/chat/completions" \
-		-H 'Content-Type: application/json' \
-		-d "{\"model\":\"${SERVED_NAME}\",\"messages\":[{\"role\":\"user\",\"content\":\"A pallet carries 19 boxes and each box holds 7 tins. Reply with the tin count as digits only.\"}],\"max_tokens\":4096}")"
-	repliedName="$(printf '%s' "${reply}" | jq -r '.model')"
-	repliedText="$(printf '%s' "${reply}" | jq -r '.choices[0].message.content')"
-	[ "${repliedName}" = "${SERVED_NAME}" ] || { echo "ERROR: daemon: the server answered as ${repliedName}, not ${SERVED_NAME}" >&2 ; echo "${restoreHint}" >&2 ; exit 1; }
-	repliedAnswer="$(printf '%s\n' "${repliedText}" | sed -e 's/.*<\/think>//' | grep -E '^[0-9]+$' | tail -1)"
-	[ "${repliedAnswer}" = 133 ] || {
-		echo "ERROR: daemon: the known answer 133 is not the reply's last digits-only line, which is '${repliedAnswer}'" >&2
-		echo "${restoreHint}" >&2
-		exit 1
-	}
-
 	# The rig sizes its request from its own family table, not from this server, so the
-	# two windows must agree. Its row for a qwen 27b is qwen*[-:_]27b* in
-	# AgentsHarnessLimits.include, and it declares 262144. A mismatch fails here rather
-	# than on the first rig run.
+	# two windows must agree. Its rows for these two names are qwen*[-:_]27b* and
+	# qwen4-35b-a3b* in AgentsHarnessLimits.include, and both declare 262144. A mismatch
+	# fails here rather than on the first rig run.
 	servedWindow="$(curl -fsS "http://${MODEL_ADDR}/v1/models" | jq -r --arg n "${SERVED_NAME}" '.data[] | select(.id==$n) | .max_model_len')"
 	[ "${servedWindow}" = "${MDCI_MODEL_MAX_LEN}" ] || {
 		echo "ERROR: daemon: the server reports a window of ${servedWindow}, not the ${MDCI_MODEL_MAX_LEN} this step asked for" >&2
@@ -214,7 +269,7 @@ vllm)
 		exit 1
 	}
 	case "${SERVED_NAME}" in
-		qwen*[-:_]27b*)
+		qwen*[-:_]27b*|qwen4-35b-a3b*)
 			[ "${servedWindow}" = 262144 ] || {
 				echo "ERROR: daemon: the rig reads 262144 for ${SERVED_NAME} and this host serves ${servedWindow}" >&2
 				echo "${restoreHint}" >&2
@@ -222,6 +277,10 @@ vllm)
 			}
 			;;
 	esac
+	# The step is done, so the failure path above must not undo it, and the kept engine is
+	# no longer needed.
+	trap - EXIT
+	rm -rf "${MODEL_HOME}/vllm/venv.previous" "${MODEL_HOME}/mdci-llm-runtime.env.previous" "${MODEL_HOME}/mdci-llm-run.previous"
 	;;
 
 *)

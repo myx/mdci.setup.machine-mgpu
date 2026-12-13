@@ -34,21 +34,23 @@ The `vllm` branch installs a pinned runtime into a virtual environment and serve
 checkpoint directory. Both pins and the window are required: a floating build, revision or
 window reaches a different state a month later.
 
-- Checkpoint: `nvidia/Qwen3.8-27B-NVFP4`, apache-2.0, three safetensors shards totalling
-  21.945 GB. Read from huggingface.co on 2026-11-10. The sha256 of every file in that
-  revision is in `data/model-runtime/nvfp4-checkpoint.manifest`, and the step verifies each
-  one before it is named.
-- Runtime build measured on this host: `vllm 0.33.0`, `b12x 1.5.1`, `torch 2.14.0`, python
-  3.14.4, driver 595.99.02, compute 12.0, 97887 MiB of video memory.
-- Kernel: the step passes `--linear-backend b12x` and fails unless the serve log names
-  `B12xNvFp4LinearKernel`. On compute 12x the CUTLASS NVFP4 kernels compute wrongly without
-  erroring, and Marlin is the silent fallback. Neither is accepted.
-- Memory measured under a real load: 80510 MiB held, of which 20.05 GiB is weights and 54.61
-  GiB is the KV cache. That is a pool reserved by `--gpu-memory-utilization 0.85`, not the
-  model's own size.
-- Window: 262144, the checkpoint's own `max_position_embeddings`. At that window the server
-  reports 6.46 concurrent requests. The step also fails when the served window disagrees
-  with the 262144 the rig's family table resolves for a qwen 27b.
+- Checkpoint: `RadixArk/Qwen4-35B-A3B-NVFP4`, apache-2.0, 36 published files totalling
+  46.9 GB, five of them under `tokenizer-compat/`. Read from huggingface.co on 2026-12-11. The
+  sha256 of every file in that revision is in `data/model-runtime/qwen4-nvfp4-checkpoint.manifest`,
+  and the step verifies each one before it is named.
+- Runtime build measured on this host: `vllm 0.35.0rc1.dev833+g81444e56e` with
+  `transformers 5.27.0`, `b12x 1.5.1`, `torch 2.14.0`, python 3.14.4, driver 595.99.02, compute
+  12.0, 97887 MiB of video memory. The build is pinned through its own commit index, so its
+  wheel stays readable after the rolling index drops it.
+- Kernel: the step passes `--linear-backend b12x`. A kernel that computes wrongly answers
+  plausibly, so the step settles the computation with one question whose answer it knows. It
+  also refuses a serve log that names no `FlashInferExperts [w=nvfp4, a=nvfp4]` line, or that
+  names a marlin or cutlass kernel.
+- Memory measured under a real load: 80466 MiB held of 97887 MiB. That is a pool reserved by
+  `--gpu-memory-utilization 0.85`, not the model's own size.
+- Window: 262144, this preset's own choice. The checkpoint declares a text window of 1048576,
+  and the rig's family table row `qwen4-35b-a3b-nvfp4` declares the 262144 the server is asked
+  for. The step fails when the served window and that row disagree.
 
 ## Rollback between runtimes
 
@@ -75,7 +77,7 @@ decides to remove it, which is a separate decision with its own rollback argumen
 | `MDCI_ACCELERATOR` | `nvidia` | which accelerator the `1.accelerator` builder installs (`nvidia` now, `amd` planned) |
 | `MDCI_MODEL_RUNTIME` | `ollama` | the model server the daemon step installs: `ollama` or `vllm` |
 | `MDCI_MODEL` | `qwen3:4b` | with `ollama`, the registry tag the daemon serves (pulled at install) |
-| `MDCI_MODEL_SERVED_NAME` | `qwen3.8-27b-nvfp4` | with `vllm`, the id the server answers as |
+| `MDCI_MODEL_SERVED_NAME` | — | with `vllm`, the id the server answers as. Required, and the instance sets it |
 | `MDCI_MODEL_MAX_LEN` | — | with `vllm`, the served window. Required, never a default |
 | `MDCI_MODEL_REVISION` | — | with `vllm`, the checkpoint commit sha. Required |
 | `MDCI_MODEL_CACHE` | — | with `vllm`, a directory already holding that revision. Files are copied and still hash-verified |
