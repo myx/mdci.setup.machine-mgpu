@@ -1,5 +1,6 @@
 Name: setup.machine-mgpu
 Requires: \
+	standard/setup.feature-myx.common \
 	standard/setup.machine-ubuntu \
 	
 
